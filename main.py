@@ -43,9 +43,10 @@ def env_int(name: str, default: int = 0) -> int:
 DISCORD_TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 TEXT_CHANNEL_ID = env_int("TEXT_CHANNEL_ID", 0)
 ROLE_ID = env_int("ROLE_ID", 0)  # 0 или пусто = пингуем @everyone
-COOLDOWN_SECONDS = max(0, env_int("COOLDOWN_SECONDS", 300))
+COOLDOWN_SECONDS = max(0, env_int("COOLDOWN_SECONDS", 10))
 
-# Время последнего уведомления по каждому серверу (time.monotonic()).
+# Время последнего срабатывания пинга для каждого пользователя (time.monotonic()).
+# Ключ — member.id, поэтому кулдаун у каждого свой и не блокирует остальных.
 _last_alert_at: dict[int, float] = {}
 
 intents = discord.Intents.default()
@@ -79,16 +80,16 @@ async def on_voice_state_update(
     if before.channel is not None or after.channel is None:
         return
 
-    guild = member.guild
     now = time.monotonic()
 
-    # 3. Кулдаун: во время него не отправляем ничего, чтобы не спамить пингами.
-    last = _last_alert_at.get(guild.id)
+    # 3. Кулдаун индивидуальный: во время него не отправляем ничего, чтобы не спамить пингами.
+    #    Другой пользователь свой кулдаун не расходует и пингуется как обычно.
+    last = _last_alert_at.get(member.id)
     if last is not None and now - last < COOLDOWN_SECONDS:
         left = COOLDOWN_SECONDS - (now - last)
         log.info(
-            "Кулдаун, осталось %.0f с — пропускаю уведомление о входе %s в «%s»",
-            left, member.display_name, after.channel.name,
+            "Кулдаун пользователя %s, осталось %.0f с — пропускаю уведомление о входе в «%s»",
+            member.display_name, left, after.channel.name,
         )
         return
 
@@ -104,8 +105,9 @@ async def on_voice_state_update(
         log.error("ID %s — это не текстовый канал (получен %s)", TEXT_CHANNEL_ID, type(target).__name__)
         return
 
-    # 5. Кулдаун ставим ДО отправки: два одновременных захода не дадут два пинга.
-    _last_alert_at[guild.id] = now
+    # 5. Кулдаун ставим ДО отправки: два одновременных захода одного пользователя
+    #    не дадут два пинга.
+    _last_alert_at[member.id] = now
     try:
         await target.send(
             build_message(member, after.channel),
@@ -114,13 +116,18 @@ async def on_voice_state_update(
     except discord.HTTPException as exc:
         # Не отправилось — возвращаем прежнюю метку, чтобы не «сжигать» кулдаун.
         if last is None:
-            _last_alert_at.pop(guild.id, None)
+            _last_alert_at.pop(member.id, None)
         else:
-            _last_alert_at[guild.id] = last
+            _last_alert_at[member.id] = last
         log.error("Не удалось отправить уведомление в канал %s: %s", TEXT_CHANNEL_ID, exc)
         return
 
     log.info("Уведомление отправлено: %s -> «%s»", member.display_name, after.channel.name)
+
+    # Изредка чистим словарь от давно истёкших записей, чтобы он не рос бесконечно.
+    if len(_last_alert_at) > 500:
+        for user_id in [uid for uid, ts in _last_alert_at.items() if now - ts >= COOLDOWN_SECONDS]:
+            _last_alert_at.pop(user_id, None)
 
 
 def main() -> None:
