@@ -6,7 +6,9 @@
   * если в канале уже кто-то сидит — бот по умолчанию молчит; при NOTIFY_WHEN_OCCUPIED=1
     пишет сообщение без пинга;
   * индивидуальный кулдаун на пользователя (COOLDOWN_SECONDS, по умолчанию 180 с)
-    защищает от повторных пингов при случайных перезаходах.
+    защищает от повторных пингов при случайных перезаходах;
+  * отправленный пинг автоматически удаляется, когда голосовой канал снова
+    становится пустым (словарь active_pings).
 
 Запуск:
     python main.py
@@ -71,6 +73,10 @@ NOTIFY_WHEN_OCCUPIED = env_bool("NOTIFY_WHEN_OCCUPIED", False)
 # Ключ — member.id, поэтому кулдаун у каждого свой и не блокирует остальных.
 _last_alert_at: dict[int, float] = {}
 
+# Отправленные сообщения-пинги по голосовым каналам: voice_channel.id -> discord.Message.
+# Нужны, чтобы удалять уведомление, когда голосовой канал снова становится пустым.
+active_pings: dict[int, discord.Message] = {}
+
 intents = discord.Intents.default()
 intents.voice_states = True  # не привилегированный интент, включается без Developer Portal
 
@@ -91,33 +97,76 @@ def humans_in(channel: discord.VoiceChannel | discord.StageChannel) -> list[disc
     return [m for m in channel.members if not m.bot]
 
 
-def is_channel_empty_before_join(
-    channel: discord.VoiceChannel | discord.StageChannel,
-) -> bool:
+def uncached_participants(channel: discord.VoiceChannel | discord.StageChannel) -> set[int]:
+    """ID участников, которые есть в голосовых состояниях сервера, но отсутствуют в кеше channel.members.
+
+    Сразу после перезапуска бота часть сидящих в войсе людей может ещё не быть в кеше
+    (привилегированный интент members боту не нужен). Тогда channel.members неполный,
+    и лучше перестраховаться, чем пинговать в занятый канал или удалять живой пинг.
+    """
+    guild = getattr(channel, "guild", None)
+    voice_states = getattr(guild, "_voice_states", None)
+    if not isinstance(voice_states, dict):
+        return set()
+    cached_ids = {m.id for m in channel.members}
+    present_ids = {
+        user_id
+        for user_id, state in voice_states.items()
+        if getattr(state, "channel", None) is not None and state.channel.id == channel.id
+    }
+    return present_ids - cached_ids
+
+
+def is_channel_empty_before_join(channel: discord.VoiceChannel | discord.StageChannel) -> bool:
     """True, если кроме зашедшего в канале нет других живых участников.
 
     Основная проверка: len([m for m in after.channel.members if not m.bot]) == 1.
-    Дополнительно сверяемся с голосовыми состояниями сервера: сразу после перезапуска
-    бота часть сидящих в войсе людей может ещё не быть в кеше участников
-    (привилегированный интент members боту не нужен), и тогда считаем канал занятым,
-    чтобы не пинговать впустую.
+    Плюс страховка от неполного кеша участников (см. uncached_participants).
     """
     if len(humans_in(channel)) != 1:
         return False
+    return not uncached_participants(channel)
 
-    guild = getattr(channel, "guild", None)
-    voice_states = getattr(guild, "_voice_states", None)
-    if isinstance(voice_states, dict):
-        cached_ids = {m.id for m in channel.members}
-        present_ids = {
-            user_id
-            for user_id, state in voice_states.items()
-            if getattr(state, "channel", None) is not None and state.channel.id == channel.id
-        }
-        if present_ids - cached_ids:
-            # В канале есть кто-то, кого нет в кеше, — наверняка человек, не пингуем.
-            return False
-    return True
+
+def channel_has_no_humans(channel: discord.VoiceChannel | discord.StageChannel) -> bool:
+    """True, если в канале не осталось живых участников (боты не считаются)."""
+    if humans_in(channel):
+        return False
+    return not uncached_participants(channel)
+
+
+async def delete_ping_message(message: discord.Message, voice_channel_name: str) -> None:
+    """Удаляет сообщение-пинг; если его уже нет или нет прав — просто пишет в лог."""
+    try:
+        await message.delete()
+        log.info("Удалил пинг-сообщение канала «%s»", voice_channel_name)
+    except (discord.NotFound, discord.Forbidden) as exc:
+        log.info(
+            "Пинг-сообщение канала «%s» удалить не вышло (%s) — считаю его неактуальным",
+            voice_channel_name, exc,
+        )
+    except discord.HTTPException as exc:
+        log.warning("Не удалось удалить пинг-сообщение канала «%s»: %s", voice_channel_name, exc)
+
+
+async def remove_active_ping(voice_channel_id: int, voice_channel_name: str) -> None:
+    """Убирает сохранённый пинг канала из active_pings и удаляет его сообщение."""
+    message = active_pings.pop(voice_channel_id, None)
+    if message is None:
+        return
+    await delete_ping_message(message, voice_channel_name)
+
+
+async def remember_active_ping(
+    voice_channel_id: int, voice_channel_name: str, message: discord.Message
+) -> None:
+    """Запоминает новый пинг канала; старое сообщение (если вдруг осталось) сначала удаляет."""
+    old = active_pings.get(voice_channel_id)
+    if old is not None:
+        active_pings.pop(voice_channel_id, None)
+        log.info("Для канала «%s» оставался старый пинг — удаляю перед заменой", voice_channel_name)
+        await delete_ping_message(old, voice_channel_name)
+    active_pings[voice_channel_id] = message
 
 
 @bot.event
@@ -135,9 +184,17 @@ async def on_voice_state_update(
     if member.bot:
         return
 
-    # 2. Только вход снаружи: (before.channel is None) и (after.channel is not None).
-    #    Переход между каналами, мут, деаф, стрим и выход из войса сюда не проходят.
-    if before.channel is not None or after.channel is None:
+    # 2. Выход или переход в другой канал (before.channel is not None):
+    #    если покинутый канал опустел — удаляем его пинг-сообщение.
+    #    Мут/деаф/стрим (before.channel == after.channel) и вход снаружи сюда не попадают.
+    if before.channel is not None:
+        left_channel = after.channel is None or after.channel.id != before.channel.id
+        if left_channel and channel_has_no_humans(before.channel):
+            await remove_active_ping(before.channel.id, before.channel.name)
+        return
+
+    # Дальше — только вход снаружи: (before.channel is None) и (after.channel is not None).
+    if after.channel is None:
         return
 
     now = time.monotonic()
@@ -156,10 +213,12 @@ async def on_voice_state_update(
 
     # 4. Пустой канал до захода -> пинг. В занятом канале — тихий режим:
     #    по умолчанию молчим, при NOTIFY_WHEN_OCCUPIED=1 пишем без пинга.
+    is_ping = False
     if is_channel_empty_before_join(channel):
         text = build_ping_message(member, channel)
         mentions = discord.AllowedMentions(everyone=True, roles=True)
         kind = "пинг"
+        is_ping = True
     elif NOTIFY_WHEN_OCCUPIED:
         text = build_quiet_message(member, channel)
         mentions = discord.AllowedMentions.none()
@@ -187,7 +246,7 @@ async def on_voice_state_update(
     #    не дадут два уведомления.
     _last_alert_at[member.id] = now
     try:
-        await target.send(text, allowed_mentions=mentions)
+        sent_message = await target.send(text, allowed_mentions=mentions)
     except discord.HTTPException as exc:
         # Не отправилось — возвращаем прежнюю метку, чтобы не «сжигать» кулдаун.
         if last is None:
@@ -198,6 +257,11 @@ async def on_voice_state_update(
         return
 
     log.info("%s отправлено: %s -> «%s»", kind, member.display_name, channel.name)
+
+    # 7. Пинг запоминаем, чтобы удалить его, когда войс опустеет.
+    #    Тихие сообщения (без пинга) не запоминаем.
+    if is_ping and sent_message is not None:
+        await remember_active_ping(channel.id, channel.name, sent_message)
 
     # Изредка чистим словарь от давно истёкших записей, чтобы он не рос бесконечно.
     if len(_last_alert_at) > 500:
